@@ -158,6 +158,12 @@ def test_import_ass_keeps_styles_tags_and_stacking(s, ws):
     ]
 
 
+def test_listed_events_carry_the_ass_name_field(s, ws):
+    s.apply(subtitles.import_subtitles, str(write(ws, "in.ass", ASS)))
+    events = report(s.current).tracks[0].events
+    assert [(e.start, e.name) for e in events if e.style == "Sub"] == [(30, "Igor"), (45, "")]
+
+
 def test_import_ass_laid_out_for_another_size_warns(s, ws):
     other = ASS.replace("PlayResX: 1280\nPlayResY: 720", "PlayResX: 1920\nPlayResY: 1080")
     r = s.apply(subtitles.import_subtitles, str(write(ws, "in.ass", other)))

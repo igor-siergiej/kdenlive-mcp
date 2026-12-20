@@ -61,6 +61,7 @@ class SubtitleEvent(BaseModel):
     start_timecode: str
     layer: int = Field(description="ASS layer: overlapping subtitles sit on different layers.")
     style: str
+    name: str = Field(default="", description="ASS Name (actor) field.")
     text: str = Field(description="Text; lines separated by \\n. ASS override tags are kept.")
 
 
@@ -210,6 +211,7 @@ def _read_ass(text: str, rate: FrameRate) -> tuple[list[str], list[SubtitleEvent
                     start_timecode=frames_to_timecode(start, rate),
                     layer=layer,
                     style=row.get("style", "").strip(),
+                    name=row.get("name", "").strip(),
                     text=row.get("text", "").replace("\\N", "\n").replace("\\n", "\n"),
                 )
             )

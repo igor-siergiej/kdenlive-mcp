@@ -9,6 +9,7 @@ migration notes in the same entry.
 
 ### Added
 
+- **list_subtitles:** events report the ASS Name field (name).
 - **`add_mix(overlap=true)`:** crossfade clips that have no handles (shots rendered to their
   exact length by another tool): the next clip and its group slide `duration` frames earlier
   over the end of the clip, like an ffmpeg `xfade`. A partner with nothing before it on its

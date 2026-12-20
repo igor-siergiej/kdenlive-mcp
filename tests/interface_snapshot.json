@@ -1437,6 +1437,7 @@
   "output": [
    "SubtitleEvent.end",
    "SubtitleEvent.layer",
+   "SubtitleEvent.name",
    "SubtitleEvent.start",
    "SubtitleEvent.start_timecode",
    "SubtitleEvent.style",
