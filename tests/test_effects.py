@@ -181,6 +181,50 @@ def test_crossfade_needs_an_adjacent_clip(s):
     assert code(s, te.add_mix, "V1@0", s.rev(), 10) == "invalid_argument"
 
 
+def mixes_of(s: Session, label: str) -> list[tuple[str | None, int | None, int | None, int | None]]:
+    track = next(t for t in s.timeline().tracks if t.label == label)
+    return [(m.service, m.start, m.end, m.cut) for m in track.mixes]
+
+
+def test_overlap_crossfade_needs_no_handles(s):
+    # Both clips use their whole source (0..59): a centred mix has no handles to use.
+    s.apply(te.insert_clip, "4", "V1", 60)
+    assert code(s, te.add_mix, "V1@0", s.rev(), 10) == "invalid_range"
+    r = s.apply(te.add_mix, "V1@0", s.rev(), 10, overlap=True)
+    assert [(c.ref, c.start, c.end, c.source_in) for c in r.clips] == [
+        ("V1@0", 0, 60, 0), ("V1@50", 50, 110, 0), ("A1@0", 0, 60, 0), ("A1@50", 50, 110, 0),
+    ]  # fmt: skip
+    assert s.clips()["V1"] == [(0, 60, 0, 59, "4"), (50, 110, 0, 59, "4")]  # no frame dropped
+    assert mixes_of(s, "V1") == [("luma", 50, 60, 60)]
+    assert mixes_of(s, "A1") == [("mix", 50, 60, 60)]
+    assert ["1:50:-1", "2:50:-1"] in s.groups()  # the pair stays grouped at its new start
+    s.apply(te.remove_mix, "V1@0", s.rev())  # back to the cut: the right clip loses the overlap
+    assert s.clips()["V1"] == [(0, 60, 0, 59, "4"), (60, 110, 10, 59, "4")]
+
+
+def test_overlap_crossfade_into_and_out_of_a_silent_clip(s):
+    s.apply(te.insert_clip, "5", "V1", 60, audio_track=None)  # video only, like a map insert
+    # Into the silent clip: only the picture mixes; the sound of the first clip is untouched.
+    s.apply(te.add_mix, "V1@0", s.rev(), 10, overlap=True)
+    assert mixes_of(s, "V1") == [("luma", 50, 60, 60)] and mixes_of(s, "A1") == []
+    assert s.clips()["V1"][-1] == (50, 110, 0, 59, "5")  # a gap opens after it: nothing ripples
+    assert s.clips()["A1"] == [(0, 60, 0, 59, "4")]
+    s.apply(te.insert_clip, "4", "V1", 110)
+    # Out of it: the next clip's sound has nothing to mix with and slides with its picture.
+    s.apply(te.add_mix, "V1@50", s.rev(), 10, overlap=True)
+    assert s.clips()["V1"][-1] == (100, 160, 0, 59, "4")
+    assert s.clips()["A1"] == [(0, 60, 0, 59, "4"), (100, 160, 0, 59, "4")]
+    assert ["1:100:-1", "2:100:-1"] in s.groups()
+    assert mixes_of(s, "V1") == [("luma", 50, 60, 60), ("luma", 100, 110, 110)]
+
+
+def test_overlap_crossfade_refuses_a_sliding_partner_into_another_clip(s):
+    s.apply(te.insert_clip, "5", "V1", 60, audio_track=None)
+    s.apply(te.insert_clip, "4", "V1", 120)
+    s.apply(te.insert_clip, "6", "A1", 110, 0, 9)  # sound right before the next clip's
+    assert code(s, te.add_mix, "V1@60", s.rev(), 10, overlap=True) == "overlap"
+
+
 # ------------------------------------------------------------------ review fixes ------
 def two_clips(s: Session) -> None:
     s.apply(te.trim_clip, "V1@0", s.rev(), end=40)  # [0,40) src 0..39

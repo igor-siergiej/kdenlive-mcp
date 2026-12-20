@@ -56,7 +56,7 @@ Details:
 - Crossfades (add_mix) need handles: trim inside the media, not at its first or last frame.
 - Cutaways and titles go on a track above the footage (add_track first).
 - Order that works: clips, trims and moves, crossfades, effects and audio, titles, subtitles \
-(import_subtitles reads an SRT or WebVTT file), guides.
+(import_subtitles reads an SRT, WebVTT or ASS file), guides.
 - Do not write one file per step: overwriting keeps rotating backups.
 - Errors start with a [code] and a hint; after [stale_revision], read the timeline again.
 - render_project validates streams and duration; use start_render + get_render_job for long \
@@ -348,11 +348,14 @@ def _register_subtitles(server: MCPServer) -> None:
         title="Import subtitles",
         annotations=EDIT,
         description=(
-            "Import a SubRip (.srt) or WebVTT (.vtt) file, UTF-8 or UTF-16 with a byte order mark, "
-            "as the main sequence's subtitles, in Kdenlive's own format: an ASS file named after "
-            "the saved project (`<destination>.ass`) with Kdenlive's default style. Times are "
-            "rounded to frames; overlapping subtitles go to separate layers; <i>, <b>, <u> become "
-            "ASS styling, other styling is dropped (warnings). Existing subtitles are refused "
+            "Import a SubRip (.srt), WebVTT (.vtt) or ASS (.ass) file, UTF-8 or UTF-16 with a byte "
+            "order mark, as the main sequence's subtitles, in Kdenlive's own format: an ASS file "
+            "named after the saved project (`<destination>.ass`). SRT/WebVTT get Kdenlive's "
+            "default style, <i>, <b>, <u> become ASS styling, other styling is dropped (warnings). "
+            "ASS keeps its styles, override tags, names, margins and effects; its layers are "
+            "renumbered so no layer has overlapping events, keeping the stacking order. Times are "
+            "rounded to frames; overlapping subtitles go to separate layers. Existing subtitles "
+            "are refused "
             "([subtitles_exist]) unless replace=true; written to a new destination their file is "
             "untouched, replaced in place it is backed up first. `offset` "
             "shifts every subtitle by that many frames. The result is written to `destination` "
@@ -361,7 +364,7 @@ def _register_subtitles(server: MCPServer) -> None:
     )
     def import_subtitles(
         path: ProjectPath,
-        subtitle_file: Annotated[str, Field(description="Path of the .srt or .vtt file.")],
+        subtitle_file: Annotated[str, Field(description="Path of the .srt, .vtt or .ass file.")],
         destination: Destination,
         offset: Annotated[int, Field(description="Frames added to every subtitle.")] = 0,
         replace: bool = False,
@@ -545,6 +548,9 @@ def _register_effects(server: MCPServer) -> None:
             "Crossfade a clip into the next clip on its track (they must touch), like Kdenlive's "
             "Mix Clips: both clips extend into their source handles around the cut, and grouped "
             "audio gets the matching audio crossfade. `duration` in frames (default 1 second). "
+            "overlap=true needs no handles (clips cut to their exact length): the next clip and "
+            "its group slide `duration` frames earlier over the end of this one, like an ffmpeg "
+            "xfade, leaving a gap after it (nothing ripples). "
             "The result is written to `destination` with the save_project_copy rules."
         ),
     )
@@ -555,6 +561,9 @@ def _register_effects(server: MCPServer) -> None:
         destination: Destination,
         duration: Annotated[int, Field(ge=2)] | None = None,
         sequence: Sequence = None,
+        overlap: Annotated[
+            bool, Field(description="Slide the next clip over this one instead of using handles.")
+        ] = False,
         overwrite: Overwrite = False,
         expected_sha256: ExpectedSha = None,
     ) -> EditResult:
@@ -563,7 +572,7 @@ def _register_effects(server: MCPServer) -> None:
             destination,
             overwrite,
             expected_sha256,
-            lambda e: timeline_edit.add_mix(e, clip, revision, duration, sequence),
+            lambda e: timeline_edit.add_mix(e, clip, revision, duration, sequence, overlap),
             revision=revision,
         )
 

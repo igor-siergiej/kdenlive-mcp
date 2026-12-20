@@ -117,6 +117,54 @@ def test_import_srt_in_kdenlive_format(s, ws):
     assert events[0].text == "Bonjour à tous\nDeuxième ligne — 東京"
 
 
+ASS = (
+    "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\n"
+    "[V4+ Styles]\n"
+    "Format: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,"
+    "Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,"
+    "MarginL,MarginR,MarginV,Encoding\n"
+    "Style: Sub,DejaVu Sans,50,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,"
+    "1,4,1,2,120,120,70,1\n"
+    "Style: Card,Oswald,100,&H00FFFFFF,&H00FFFFFF,&H00141414,&H96000000,-1,0,0,0,100,100,1,0,1,5,"
+    "3,1,0,0,0,1\n"
+    "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+    "Dialogue: 4,0:00:01.00,0:00:04.00,Card,,0,0,0,,{\\an7\\pos(80,600)\\fad(200,300)}MENAGGIO\n"
+    "Dialogue: 0,0:00:01.00,0:00:02.00,Sub,Igor,10,20,30,,{\\c&H00FFD15A&}Hold on,\\Nso I'm just\n"
+    "Dialogue: 0,0:00:01.50,0:00:03.00,Sub,,0,0,0,,{\\fad(150,150)}overlapping line\n"
+    "Dialogue: 2,0:00:02.00,0:00:03.00,Card,,0,0,0,,{\\p1}m 0 0 l 700 0 700 250 0 250{\\p0}\n"
+)
+
+
+def test_import_ass_keeps_styles_tags_and_stacking(s, ws):
+    r = s.apply(subtitles.import_subtitles, str(write(ws, "in.ass", ASS)))
+    assert (r.events, r.layers, r.format, r.warnings) == (4, 4, "ass", [])
+    text = (ws / "step1.kdenlive.ass").read_text(encoding="utf-8")
+    styles = [ln.split(",")[0] for ln in text.splitlines() if ln.startswith("Style:")]
+    assert styles == ["Style: Default", "Style: Sub", "Style: Card"]  # Default kept for Kdenlive
+    events = [ln for ln in text.splitlines() if ln.startswith("Dialogue:")]
+    # source layer 0 needs two rows (overlap), then 2, then 4: order kept, nothing overlaps
+    assert [e.removeprefix("Dialogue: ") for e in events] == [
+        "0,00:00:01.00,00:00:02.00,Sub,Igor,10,20,30,,{\\c&H00FFD15A&}Hold on,\\Nso I'm just",
+        "1,00:00:01.50,00:00:03.00,Sub,,0,0,0,,{\\fad(150,150)}overlapping line",
+        "2,00:00:02.00,00:00:03.00,Card,,0,0,0,,{\\p1}m 0 0 l 700 0 700 250 0 250{\\p0}",
+        "3,00:00:01.00,00:00:04.00,Card,,0,0,0,,{\\an7\\pos(80,600)\\fad(200,300)}MENAGGIO",
+    ]
+    assert "MaxLayer: 3" in text
+    (track,) = report(s.current).tracks
+    assert track.styles == ["Default", "Sub", "Card"]
+    assert [(e.start, e.layer, e.style) for e in track.events][:2] == [
+        (30, 0, "Sub"),
+        (30, 3, "Card"),
+    ]
+
+
+def test_import_ass_laid_out_for_another_size_warns(s, ws):
+    other = ASS.replace("PlayResX: 1280\nPlayResY: 720", "PlayResX: 1920\nPlayResY: 1080")
+    r = s.apply(subtitles.import_subtitles, str(write(ws, "in.ass", other)))
+    assert any("1920x1080" in w for w in r.warnings)
+    assert "PlayResX: 1920" in (ws / "step1.kdenlive.ass").read_text(encoding="utf-8")
+
+
 def test_frames_are_snapped_like_kdenlive(s, ws):
     """Times become whole frames (29.97 fps), then centiseconds in the ASS file."""
     srt = write(ws, "in.srt", "1\n00:00:00,020 --> 00:00:00,040\nx\n")

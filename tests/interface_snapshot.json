@@ -337,6 +337,7 @@
    "destination",
    "duration",
    "expected_sha256",
+   "overlap",
    "overwrite",
    "path",
    "revision",

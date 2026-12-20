@@ -1,10 +1,15 @@
-"""Subtitles (#16): read a sequence's subtitle track, import SRT and WebVTT files.
+"""Subtitles (#16): read a sequence's subtitle track, import SRT, WebVTT and ASS files.
 
 Kdenlive 26.08.2 stores the main sequence's subtitles in ``<project file>.ass`` next to the
 project (written by Kdenlive in tests/fixtures/kd26/kd26-subtitle.kdenlive.ass), referenced by
 an internal ``avfilter.subtitles`` filter on the sequence tractor (``av.filename``, relative)
 and listed in ``kdenlive:sequenceproperties.subtitlesList``. The import writes the same file
 next to the saved project (writer.save names it after the destination, like Kdenlive's Save As).
+
+An ASS file keeps its styles, override tags, names, margins and effects: Kdenlive 26 reads the
+styles from the ``[V4+ Styles]`` section of the subtitle file and renders it with libass. Its
+layers are remapped so that no two events of one layer overlap (Kdenlive shows each layer as a
+row), keeping the stacking order: every event of a source layer sits above those of lower ones.
 """
 
 from __future__ import annotations
@@ -40,7 +45,13 @@ STYLES_PROPERTY = "kdenlive:sequenceproperties.globalSubtitleStyles"
 MAX_BYTES = 10 * 1024 * 1024
 MAX_CUES = 50_000
 MAX_HOURS = 100  # ASS timestamps written by Kdenlive have two-digit hours
-FORMATS = {".srt": "srt", ".vtt": "vtt"}
+FORMATS = {".srt": "srt", ".vtt": "vtt", ".ass": "ass"}
+DEFAULT_STYLE = (
+    "Style: Default,Arial,40.00,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,"
+    "100.00,100.00,0.00,0.00,1,1.00,0.00,2,40,40,26,1"
+)
+ASS_FIELDS = ("layer", "start", "end", "style", "name", "marginl", "marginr", "marginv",
+              "effect", "text")  # fmt: skip
 
 
 # ---------------------------------------------------------------- models ------------
@@ -90,6 +101,10 @@ class Cue:
     end_ms: int
     text: str
     number: int  # 1-based cue position, for messages
+    layer: int = 0  # source ASS layer (stacking order)
+    style: str = "Default"
+    fields: tuple[str, str, str, str, str] = ("", "0", "0", "0", "")  # name, margins, effect
+    raw: bool = False  # ASS text: kept verbatim
 
 
 # ---------------------------------------------------------------- time --------------
@@ -341,10 +356,83 @@ def _parse_vtt(text: str, name: str) -> tuple[list[Cue], list[str]]:
 LINE_BREAKS = str.maketrans({c: "\n" for c in "\u2028\u2029\x85\x0b\x0c"})
 
 
+def _parse_ass(text: str, name: str) -> tuple[list[Cue], list[str], dict[str, str], list[str]]:
+    """(cues, style lines, script info, warnings) of an ASS file; times rounded to ms."""
+    cues: list[Cue] = []
+    styles: list[str] = []
+    info: dict[str, str] = {}
+    warnings: list[str] = []
+    section, fmt, skipped = "", list(ASS_FIELDS), 0
+    for number, raw in enumerate(text.split("\n"), 1):
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line.lower()
+            continue
+        key, _, value = line.partition(":")
+        key = key.strip()
+        if section == "[script info]" and key and not line.startswith(";"):
+            info[key] = value.strip()
+        elif section in ("[v4+ styles]", "[v4 styles]") and key == "Style":
+            styles.append(f"Style: {value.strip()}")
+        elif section == "[events]" and key == "Format":
+            fmt = [f.strip().lower() for f in value.split(",")]
+            if fmt[-1] != "text" or not set(ASS_FIELDS) <= set(fmt):
+                raise ProjectError("invalid_argument", f"{name} line {number}: unknown Format.")
+        elif section == "[events]" and key == "Dialogue":
+            fields = value.lstrip().split(",", len(fmt) - 1)
+            row = dict(zip(fmt, fields, strict=False))
+            try:
+                start, end = (_ass_ms(row.get(k, "")) for k in ("start", "end"))
+                layer = int(row.get("layer", "0") or 0)
+            except ValueError:
+                skipped += 1
+                continue
+            name_, ml, mr, mv, effect = (
+                row.get(k, d).strip()
+                for k, d in (
+                    ("name", ""),
+                    ("marginl", "0"),
+                    ("marginr", "0"),
+                    ("marginv", "0"),
+                    ("effect", ""),
+                )
+            )
+            style = row.get("style", "").strip() or "Default"
+            cues.append(
+                Cue(
+                    start,
+                    end,
+                    row.get("text", ""),
+                    len(cues) + 1,
+                    layer,
+                    style,
+                    (name_, ml, mr, mv, effect),
+                    raw=True,
+                )
+            )
+    if skipped:
+        warnings.append(f"{skipped} Dialogue line(s) with an unreadable time or layer skipped.")
+    known = {s.split(":", 1)[1].split(",", 1)[0].strip() for s in styles} | {"Default"}
+    missing = sorted({c.style for c in cues} - known)
+    if missing:
+        warnings.append(f"Styles used but not defined (libass uses Default): {missing}.")
+    return cues, styles, info, warnings
+
+
+def _ass_ms(value: str) -> int:
+    match = re.fullmatch(r"(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})", value.strip())
+    if not match:
+        raise ValueError(value)
+    h, m, s, frac = match.groups()
+    return ((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int(frac.ljust(3, "0"))
+
+
 def _ass_text(cue: Cue, warnings: list[str]) -> str:
     # Other line separators would start a new line (an injected event) in the ASS file.
     text = cue.text.translate(LINE_BREAKS).replace("\t", " ")
     text = "".join(c for c in text if c == "\n" or unicodedata.category(c) != "Cc")
+    if cue.raw:  # ASS: override tags and \N are the author's
+        return text.replace("\n", " ")
     # ASS override blocks ({\an8}, from many SRT tools) are kept; other braces would hide text.
     parts = re.split(r"(\{\\[^{}]*\})", text)
     plain = [i for i in range(0, len(parts), 2) if "{" in parts[i] or "}" in parts[i]]
@@ -367,9 +455,20 @@ def _ass_text(cue: Cue, warnings: list[str]) -> str:
 
 # ---------------------------------------------------------------- writing -----------
 def _ass_document(
-    rows: list[tuple[int, str, str, str]], width: int, height: int, max_layer: int
+    rows: list[tuple[int, str, str, str]],
+    width: int,
+    height: int,
+    max_layer: int,
+    styles: list[str] | None = None,
+    fields: list[tuple[str, str, str, str, str, str]] | None = None,
 ) -> str:
-    """The ASS file as Kdenlive 26.08.2 writes it (header copied from its own output)."""
+    """The ASS file as Kdenlive 26.08.2 writes it (header copied from its own output).
+
+    `styles` are extra style lines (an imported ASS file's); `fields` give each row's style,
+    name, margins and effect (default: Kdenlive's Default style, empty fields)."""
+    own = styles or []
+    if not any(s.split(":", 1)[1].split(",", 1)[0].strip() == "Default" for s in own):
+        own = [DEFAULT_STYLE, *own]
     head = [
         "[Script Info]",
         "; Script generated by Kdenlive 26.08.2",
@@ -390,42 +489,53 @@ def _ass_document(
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
         "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        "Style: Default,Arial,40.00,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,"
-        "100.00,100.00,0.00,0.00,1,1.00,0.00,2,40,40,26,1",
+        *own,
         "",
         "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
+    extra = fields or [("Default", "", "0", "0", "0", "")] * len(rows)
     lines = [
-        f"Dialogue: {layer},{start},{end},Default,,0,0,0,,{text}"
-        for layer, start, end, text in rows
+        f"Dialogue: {layer},{start},{end},{','.join(f)},{text}"
+        for (layer, start, end, text), f in zip(rows, extra, strict=True)
     ]
     return "\n".join([*head, *lines]) + "\n"
 
 
-def _layers(spans: list[tuple[int, int]]) -> list[int]:
-    """First layer where each span does not overlap an earlier one (spans sorted by start)."""
-    ends: list[int] = []
-    result = []
-    for start, end in spans:
-        layer = next((i for i, e in enumerate(ends) if e <= start), len(ends))
-        if layer == len(ends):
-            ends.append(end)
-        else:
-            ends[layer] = end
-        result.append(layer)
+def _layers(spans: list[tuple[int, int]], bands: list[int] | None = None) -> list[int]:
+    """First layer where each span does not overlap an earlier one (spans sorted by start).
+
+    With `bands` (each span's source layer), every source layer gets its own range of layers,
+    above those of lower source layers, so the stacking order is kept."""
+    if bands is None:
+        bands = [0] * len(spans)
+    result = [0] * len(spans)
+    base = 0
+    for band in sorted(set(bands)):
+        ends: list[int] = []
+        for i, (start, end) in enumerate(spans):
+            if bands[i] != band:
+                continue
+            layer = next((k for k, e in enumerate(ends) if e <= start), len(ends))
+            if layer == len(ends):
+                ends.append(end)
+            else:
+                ends[layer] = end
+            result[i] = base + layer
+        base += len(ends)
     return result
 
 
-def _read_cues(subtitle_file: str) -> tuple[Path, str, list[Cue], list[str]]:
+def _read_cues(
+    subtitle_file: str,
+) -> tuple[Path, str, list[Cue], list[str], tuple[list[str], dict[str, str]]]:
     path = policy.check_allowed(Path(subtitle_file).expanduser(), "Reading subtitles")
     kind = FORMATS.get(path.suffix.lower())
     if kind is None:
         raise ProjectError(
             "invalid_argument",
-            f"{path.name}: only SubRip (.srt) and WebVTT (.vtt) files are imported.",
-            "Convert other formats first, e.g. `ffmpeg -i in.ass out.srt` (ASS styling is "
-            "then lost).",
+            f"{path.name}: only SubRip (.srt), WebVTT (.vtt) and ASS (.ass) files are imported.",
+            "Convert other formats first, e.g. `ffmpeg -i in.ssa out.ass`.",
         )
     try:
         if path.stat().st_size > MAX_BYTES:
@@ -436,12 +546,17 @@ def _read_cues(subtitle_file: str) -> tuple[Path, str, list[Cue], list[str]]:
     except OSError as exc:
         raise ProjectError("invalid_path", f"Cannot read {path}: {exc.strerror}.") from exc
     text = _decode(data, path.name).replace("\r\n", "\n").replace("\r", "\n")
-    cues, warnings = (_parse_srt if kind == "srt" else _parse_vtt)(text, path.name)
+    ass: tuple[list[str], dict[str, str]] = ([], {})
+    if kind == "ass":
+        cues, styles, info, warnings = _parse_ass(text, path.name)
+        ass = (styles, info)
+    else:
+        cues, warnings = (_parse_srt if kind == "srt" else _parse_vtt)(text, path.name)
     if not cues:
         raise ProjectError("invalid_argument", f"{path.name} has no subtitle.")
     if len(cues) > MAX_CUES:
         raise ProjectError("invalid_argument", f"At most {MAX_CUES} subtitles per file.")
-    return path, kind, cues, warnings
+    return path, kind, cues, warnings, ass
 
 
 def _place(
@@ -536,8 +651,8 @@ def import_subtitles(
     replace: bool = False,
     sequence: str | None = None,
 ) -> SubtitleImport:
-    """Import an SRT or WebVTT file as the sequence's subtitles (written at save time)."""
-    path, kind, cues, warnings = _read_cues(subtitle_file)
+    """Import an SRT, WebVTT or ASS file as the sequence's subtitles (written at save time)."""
+    path, kind, cues, warnings, (styles, info) = _read_cues(subtitle_file)
     seq = _sequence(edit, sequence)
     uuid = props(seq).get("kdenlive:uuid")
     if uuid and uuid != edit.doc.doc_property("uuid"):
@@ -548,7 +663,7 @@ def import_subtitles(
         )
     rate = edit.doc.rate
     spans = _place(cues, rate, offset, path.name, warnings)
-    layers = _layers([(start, end) for start, end, _ in spans])
+    layers = _layers([(start, end) for start, end, _ in spans], [c.layer for _, _, c in spans])
     placed = sorted(  # Kdenlive writes the events layer by layer
         zip(layers, spans, strict=True), key=lambda item: (item[0], item[1][0], item[1][1])
     )
@@ -560,7 +675,21 @@ def import_subtitles(
     profile = edit.root.find("profile")
     width = int(profile.get("width", "1920")) if profile is not None else 1920
     height = int(profile.get("height", "1080")) if profile is not None else 1080
-    document = _ass_document(rows, width, height, max(layers))
+    play_x, play_y = info.get("PlayResX", ""), info.get("PlayResY", "")
+    if play_x.isdigit() and play_y.isdigit() and (int(play_x), int(play_y)) != (width, height):
+        warnings.append(
+            f"{path.name} is laid out for {play_x}x{play_y}, the project is {width}x{height}: "
+            "libass scales it, positions keep their proportions."
+        )
+        width, height = int(play_x), int(play_y)
+    document = _ass_document(
+        rows,
+        width,
+        height,
+        max(layers),
+        styles,
+        [(cue.style, *cue.fields) for _, (_, _, cue) in placed] if kind == "ass" else None,
+    )
     edit.pending_files.append(
         PendingFile(".ass", document.encode("utf-8"), _pointer(edit, seq, existing))
     )

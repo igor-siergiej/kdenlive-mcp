@@ -992,8 +992,13 @@ def _mix_transition(
     return element
 
 
-def _plan_mix(tl: Timeline, t: Track, left: Item, frames: int) -> tuple[Item, int, int]:
-    """Check one track's side of a crossfade: (next clip, frames before, frames after the cut)."""
+def _plan_mix(
+    tl: Timeline, t: Track, left: Item, frames: int, overlap: bool = False
+) -> tuple[Item, int, int]:
+    """Check one track's side of a crossfade: (next clip, frames before, frames after the cut).
+
+    With `overlap`, no handles are used: the next clip starts `frames` earlier, over the end of
+    the left one, with its own first frames (before = frames, after = 0)."""
     tl.check_editable(t)
     existing = next((m for m in tl.mixes(t) if m.at_end_of(left)), None)
     if existing is not None:
@@ -1026,11 +1031,14 @@ def _plan_mix(tl: Timeline, t: Track, left: Item, frames: int) -> tuple[Item, in
         )
     if 1 - left.layer >= len(t.layers):
         raise ProjectError("unsupported_structure", f"Track {t.label} has no second layer.")
-    head = _handles(tl, right)[0]
-    tail = _handles(tl, left)[1]
-    before = min(frames // 2, head)
-    after = min(frames - before, tail)
-    before = min(frames - after, head)
+    if overlap:
+        before, after = frames, 0
+    else:
+        head = _handles(tl, right)[0]
+        tail = _handles(tl, left)[1]
+        before = min(frames // 2, head)
+        after = min(frames - before, tail)
+        before = min(frames - after, head)
     # Room on both layers: the left clip grows by `after` on its layer, the right one starts
     # `before` earlier on the other layer (#92 review: never into a neighbour or its mix).
     others = [c for c in tl.clips(t) if c.element not in (left.element, right.element)]
@@ -1067,26 +1075,71 @@ def _plan_mix(tl: Timeline, t: Track, left: Item, frames: int) -> tuple[Item, in
     return right, before, after
 
 
+def _overlap_plan(
+    tl: Timeline, track: Track, item: Item, frames: int
+) -> tuple[list[tuple[Track, Item, Item, int, int]], list[tuple[Track, Item]]]:
+    """Overlap crossfade: (mixes, partners that only slide). The next clip's group decides: a
+    track where both sides have a clip gets a mix; a partner with nothing before it on its track
+    (e.g. the sound of a shot after a silent clip) slides `frames` earlier with it."""
+    right = _next_clip(tl, track, item)
+    if right is None:
+        raise ProjectError(
+            "invalid_argument",
+            f"No clip starts where the clip on {track.label} ends (frame {item.end}).",
+            "Move the next clip so it touches this one; a crossfade joins two adjacent clips.",
+        )
+    lefts = {t.index: left for t, left in tl.partners(track, item)}
+    plan, slide = [], []
+    for t, r in tl.partners(track, right):
+        left = lefts.get(t.index)
+        if left is not None and r.start == left.end:
+            nxt, before, after = _plan_mix(tl, t, left, frames, overlap=True)
+            if nxt.element is not r.element:
+                raise ProjectError(
+                    "unsupported_structure", f"The next clips on {t.label} are not grouped."
+                )
+            plan.append((t, left, r, before, after))
+        else:
+            if r.start < frames or not tl.free(t, r.start - frames, r.start, {id(r.element)}):
+                raise ProjectError(
+                    "overlap",
+                    f"On {t.label}, the clip grouped with the next one cannot start {frames} "
+                    "frames earlier: something is already there.",
+                )
+            slide.append((t, r))
+    return plan, slide
+
+
 def add_mix(
     edit: EditableProject,
     ref: str,
     revision: str,
     duration: int | None = None,
     sequence: str | None = None,
+    overlap: bool = False,
 ) -> TimelineEditResult:
     """Crossfade the clip into the next one on its track (Kdenlive's *Mix Clips*).
 
     Like Kdenlive, the mix is centred on the cut when the handles allow, both clips are extended
     into their handles, and the right clip goes to the other layer. Grouped audio/video clips
     get the matching audio crossfade.
+
+    With `overlap`, no handles are needed (clips cut to their exact length, as rendered by
+    another tool): the next clip and its group slide `duration` frames earlier over the end of
+    the clip, playing their own first frames during the mix, like an ffmpeg xfade. Nothing
+    ripples: a gap of `duration` frames opens after the next clip.
     """
     tl = _open(edit, revision, sequence, needs_revision=True)
     track, item = tl.resolve_ref(ref)
     frames = round(tl.doc.rate.num / tl.doc.rate.den) if duration is None else duration
     if frames < 2:
         raise ProjectError("invalid_argument", "A crossfade lasts at least 2 frames.")
-    plan = [(t, left, *_plan_mix(tl, t, left, frames)) for t, left in tl.partners(track, item)]
-    if len(plan) > 1:  # grouped clips: the next clips must be grouped together too
+    slide: list[tuple[Track, Item]] = []
+    if overlap:
+        plan, slide = _overlap_plan(tl, track, item, frames)
+    else:
+        plan = [(t, left, *_plan_mix(tl, t, left, frames)) for t, left in tl.partners(track, item)]
+    if len(plan) > 1 and not overlap:  # grouped clips: the next clips must be grouped together too
         t0, right0 = plan[0][0], plan[0][2]
         group = {id(i.element) for _t, i in tl.partners(t0, right0)}
         if any(id(right.element) not in group for _t, _l, right, _b, _a in plan):
@@ -1110,8 +1163,9 @@ def add_mix(
         )
         extended = next(c for c in tl.clips(t) if c.element is left.element)
         tl.set_bounds(t, extended, extended.start, extended.end + after)
-        source_in, _ = tl._entry_bounds(right.element)
-        right.element.set("in", frames_to_clock(source_in - before, tl.doc.rate))
+        if not overlap:
+            source_in, _ = tl._entry_bounds(right.element)
+            right.element.set("in", frames_to_clock(source_in - before, tl.doc.rate))
         tl._rebuild(t, [*tl.placed(t, new_layer), (cut - before, right.element)], new_layer)
         _mix_transition(tl, t, left.layer, cut - before, cut + after, after)
         anchor_fades(tl, left.element)
@@ -1121,9 +1175,17 @@ def add_mix(
             _placement(tl, t, left.start, left.element),
             _placement(tl, t, cut - before, right.element),
         ]
+    for t, r in slide:
+        current = next(c for c in tl.clips(t) if c.element is r.element)
+        rest = [(s, e) for s, e in tl.placed(t, current.layer) if e is not r.element]
+        tl._rebuild(t, [*rest, (current.start - frames, r.element)], current.layer)
+        moved[(t.index, current.start)] = current.start - frames
+        placements.append(_placement(tl, t, current.start - frames, r.element))
     tl.rekey(moved)
     duration_frames = tl.refresh_durations()
-    edit.changes.append(f"timeline: crossfade of {frames} frames after {ref}")
+    edit.changes.append(
+        f"timeline: crossfade of {frames} frames after {ref}" + (" (overlap)" if overlap else "")
+    )
     return TimelineEditResult(
         operation="mix", clips=placements, sequence_duration_frames=duration_frames
     )

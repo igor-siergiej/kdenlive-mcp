@@ -7,6 +7,15 @@ migration notes in the same entry.
 
 ## [Unreleased]
 
+### Added
+
+- **`add_mix(overlap=true)`:** crossfade clips that have no handles (shots rendered to their
+  exact length by another tool): the next clip and its group slide `duration` frames earlier
+  over the end of the clip, like an ffmpeg `xfade`. A partner with nothing before it on its
+  track (the sound of a shot after a silent clip) slides with it.
+- **`import_subtitles` reads ASS files:** styles, override tags, names, margins and effects are
+  kept; layers are renumbered so no layer has overlapping events, keeping the stacking order.
+
 ## [1.0.0rc2] - 2026-11-13
 
 Second release candidate of 1.0. No interface change since 1.0.0rc1: the server now tells

@@ -26,7 +26,7 @@ tool does not declare are refused with `[invalid_argument]` (input schemas say
 | `list_markers` | yes | Timeline guides, clip markers and marker categories |
 | `add_marker` / `update_marker` / `remove_marker` | no (writes a file) | Timeline guides (chapters) and clip markers |
 | `list_subtitles` | yes | A sequence's subtitles: file, styles, events with frames, layers and text |
-| `import_subtitles` | no (writes files) | Import an SRT or WebVTT file as the main sequence's subtitles |
+| `import_subtitles` | no (writes files) | Import an SRT, WebVTT or ASS file as the main sequence's subtitles |
 | `relink_media` | no (writes a file) | Point bin clips at moved or replacement media files |
 | `list_render_presets` | yes | Render presets of the installed Kdenlive |
 | `render_project` | no (creates a file) | Render with `kdenlive --render`, then validate the output |
@@ -498,6 +498,11 @@ after    V1  [ A ............ ]                          layer 0, extended by `a
 - **Duration:** frames (at least 2, default 1 second), centred on the cut when both clips have
   enough source **handles** (frames beyond their current in/out); otherwise it shifts to the side
   that has them. Too few handles in total, or a mix longer than a clip, is `[invalid_range]`.
+- **Overlap (`overlap=true`):** no handles needed, for shots rendered to their exact length by
+  another tool. B and its group slide `duration` frames earlier over the end of A and play their
+  own first frames during the mix (an ffmpeg `xfade`); A is not extended. Nothing ripples: a gap
+  of `duration` frames opens after B. A partner of B with nothing before it on its track (the
+  sound of a shot that follows a silent clip) slides with B.
 - **Pairs:** grouped audio/video clips get the matching mix on the partner track (`mix`, with
   `luma` on video), and groups are kept.
 - **Format:** Kdenlive 26.08.2's own: the second clip moves to the track's other layer, and a
@@ -595,7 +600,8 @@ codes such as `{\i1}` are kept), sorted by start; `max_events` bounds the list (
 
 | Topic | Rule |
 |---|---|
-| Formats | SubRip `.srt` and WebVTT `.vtt`. Others (ASS, SBV…) are refused with a conversion hint. |
+| Formats | SubRip `.srt`, WebVTT `.vtt` and ASS `.ass`. Others (SSA, SBV…) are refused with a conversion hint. |
+| ASS | Styles, override tags (`{\pos}`, `{\fad}`, drawings…), names, margins and effects are kept verbatim; Kdenlive reads the styles from the file and renders it with libass. Layers are renumbered so that no layer has overlapping events (Kdenlive shows each layer as a row): each source layer gets its own range, above lower source layers, so the stacking order is kept. A `PlayResX/Y` different from the project is kept, with a warning. Fonts must be installed where Kdenlive can find them. |
 | Encodings | UTF-8 (with or without BOM) and UTF-16 with a BOM. Anything else is refused (`[invalid_argument]`, with an `iconv` hint): it cannot be detected reliably. |
 | Timing | Cue times are rounded to the nearest frame (half up), then written to the nearest centisecond (ASS precision), so a subtitle edge can render up to one frame early or late. A cue shorter than a frame lasts one frame (warning). `offset` adds frames to every cue; a cue starting before frame 0 is `[invalid_range]`. Cues ending after 100 hours are `[invalid_range]`. |
 | Overlaps | Kept: an overlapping cue goes to the next free ASS layer (`layers` in the result), as Kdenlive stores overlapping subtitles. ASS only moves events apart on the same layer, so overlapping cues are drawn over each other, in Kdenlive and in renders, as with subtitles made in Kdenlive (#16): move one in Kdenlive if both must be read. |
