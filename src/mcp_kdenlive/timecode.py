@@ -7,13 +7,16 @@ MLT accepts several textual forms, all of which appear in Kdenlive projects:
 * clock strings ``HH:MM:SS.mmm`` (what Kdenlive 26.08 writes for ``in``/``out``/blank lengths)
 * SMPTE ``HH:MM:SS:FF`` (non-drop) or ``HH:MM:SS;FF`` (drop-frame notation)
 
-Clock strings are converted by rounding ``seconds * fps`` to the nearest frame, which is
-exact for the millisecond values Kdenlive writes at 25 fps and the nearest valid frame at
-rational rates such as 30000/1001.
+Clock strings are read and written exactly as MLT does (``mlt_property.c``,
+``time_clock_to_frames`` / ``time_clock_from_frames``), because MLT and Kdenlive read them that
+way: hours and minutes are whole blocks of ``floor(fps * 3600)`` / ``floor(fps * 60)`` frames and
+only the seconds are rounded. At rational rates such as 30000/1001 this differs from the true
+time by up to a frame after the first minute (frame 15604 is ``00:08:40.674``, not 520.680 s).
 """
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from fractions import Fraction
@@ -72,8 +75,11 @@ def parse_time(value: str, rate: FrameRate) -> int:
     clock = _CLOCK.match(text)
     if clock:
         h, m, s = clock.groups()
-        seconds = Fraction(int(h or 0) * 3600 + int(m) * 60) + Fraction(s.replace(",", "."))
-        return _round_half_up(seconds * rate.fps)
+        fps = rate.num / rate.den  # MLT's double
+        hours, minutes, seconds = int(h or 0), int(m), float(s.replace(",", "."))
+        return (
+            math.floor(fps * hours * 3600) + math.floor(fps * minutes * 60) + round(fps * seconds)
+        )
     raise TimeFormatError(f"unrecognised time value {value!r}")
 
 
@@ -93,9 +99,21 @@ def frames_to_timecode(frames: int, rate: FrameRate) -> str:
 
 
 def frames_to_clock(frames: int, rate: FrameRate) -> str:
-    """Clock string HH:MM:SS.mmm as written by Kdenlive (milliseconds, rounded)."""
-    millis = _round_half_up(Fraction(frames) / rate.fps * 1000)
-    seconds, ms = divmod(millis, 1000)
-    minutes, ss = divmod(seconds, 60)
-    hh, mm = divmod(minutes, 60)
-    return f"{hh:02d}:{mm:02d}:{ss:02d}.{ms:03d}"
+    """Clock string HH:MM:SS.mmm as MLT (and so Kdenlive) writes it: time_clock_from_frames."""
+    fps = rate.num / rate.den
+    save = frames
+    hours = int(min(max(frames / (fps * 3600), 0), 999999))
+    frames -= math.floor(hours * 3600 * fps)
+    mins = int(min(max(frames / (fps * 60), 0), 60))
+    if mins == 60:  # floating point error
+        hours += 1
+        frames = save - math.floor(hours * 3600 * fps)
+        mins = 0
+    save = frames
+    frames -= math.floor(mins * 60 * fps)
+    secs = min(max(frames / fps, 0.0), 60.0)
+    if secs >= 60.0:  # floating point error
+        mins += 1
+        frames = save - math.floor(mins * 60 * fps)
+        secs = frames / fps
+    return f"{hours:02d}:{mins:02d}:{secs:06.3f}"
