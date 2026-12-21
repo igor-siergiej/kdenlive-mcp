@@ -164,6 +164,34 @@ def test_listed_events_carry_the_ass_name_field(s, ws):
     assert [(e.start, e.name) for e in events if e.style == "Sub"] == [(30, "Igor"), (45, "")]
 
 
+def test_kdenlive_overflowed_centiseconds_read_like_libass():
+    from mcp_kdenlive.timecode import FrameRate
+
+    ntsc = FrameRate(30000, 1001)
+    # Kdenlive 26.12 saved 08:51.00 as 08:50.100; libass renders it at 51.00 s.
+    assert subtitles._parse_ass_time("00:08:50.100", ntsc) == subtitles._parse_ass_time(
+        "00:08:51.00", ntsc
+    )
+
+
+def test_import_avoids_frames_kdenlive_writes_wrongly(s, ws):
+    from mcp_kdenlive.timecode import FrameRate
+
+    ntsc = FrameRate(30000, 1001)
+    bad = next(f for f in range(1, 5000) if subtitles._kdenlive_overflows(f, ntsc))
+    ms = bad * 1001 // 30  # a time inside that frame
+    t = f"0:{ms // 60000:02d}:{ms // 1000 % 60:02d}.{ms % 1000 // 10:02d}"
+    src = ASS.partition("[Events]")[0] + (
+        "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n"
+        f"Dialogue: 0,{t},0:01:30.00,Sub,,0,0,0,,x\n"
+    )
+    r = s.apply(subtitles.import_subtitles, str(write(ws, "edge.ass", src)))
+    (event,) = report(s.current).tracks[0].events
+    assert event.start == bad + 1
+    assert not subtitles._kdenlive_overflows(event.start, ntsc)
+    assert any("moved one frame" in w for w in r.warnings)
+
+
 def test_import_ass_laid_out_for_another_size_warns(s, ws):
     other = ASS.replace("PlayResX: 1280\nPlayResY: 720", "PlayResX: 1920\nPlayResY: 1080")
     r = s.apply(subtitles.import_subtitles, str(write(ws, "in.ass", other)))
@@ -189,7 +217,8 @@ def test_webvtt(s, ws):
     assert r.format == "vtt" and any("cue settings" in w for w in r.warnings)
     events = report(s.current).tracks[0].events
     assert [e.text for e in events] == ["Salut toi", "Une heure"]
-    assert events[1].start == round(3600 * 30000 / 1001)
+    # 1 h is frame 107892, whose time Kdenlive writes as 59:59.100: moved one frame later
+    assert events[1].start == round(3600 * 30000 / 1001) + 1
 
 
 @pytest.mark.parametrize("bom", ["utf-8-sig", "utf-16"])

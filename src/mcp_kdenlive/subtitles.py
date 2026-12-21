@@ -124,12 +124,15 @@ def _ass_time(frame: int, rate: FrameRate) -> str:
 
 
 def _parse_ass_time(value: str, rate: FrameRate) -> int:
-    match = re.fullmatch(r"(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})", value.strip())
-    if not match:
-        raise ValueError(value)
-    h, m, s, frac = match.groups()
-    seconds = Fraction(int(h) * 3600 + int(m) * 60 + int(s)) + Fraction(int(frac), 10 ** len(frac))
-    return _round_half_up(seconds * rate.fps)
+    return _round_half_up(Fraction(_ass_ms(value), 1000) * rate.fps)
+
+
+def _kdenlive_overflows(frame: int, rate: FrameRate) -> bool:
+    """True when Kdenlive 26 writes this frame's time wrongly in its ASS file: its timeToString
+    rounds milliseconds 996-999 to 100 centiseconds without a carry (51.00 s becomes 50.100),
+    and Kdenlive itself then reads 50.100 back as 50.1 s."""
+    ms = math.floor(Fraction(frame * 1000) / rate.fps)
+    return ms % 1000 >= 996
 
 
 # ---------------------------------------------------------------- reading -----------
@@ -422,11 +425,13 @@ def _parse_ass(text: str, name: str) -> tuple[list[Cue], list[str], dict[str, st
 
 
 def _ass_ms(value: str) -> int:
+    """ASS time in ms as libass reads it: the digits after the point are a whole number of
+    centiseconds, whatever their count (Kdenlive 26 writes 50.100 for 51.00 s)."""
     match = re.fullmatch(r"(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})", value.strip())
     if not match:
         raise ValueError(value)
     h, m, s, frac = match.groups()
-    return ((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int(frac.ljust(3, "0"))
+    return ((int(h) * 60 + int(m)) * 60 + int(s)) * 1000 + int(frac) * 10
 
 
 def _ass_text(cue: Cue, warnings: list[str]) -> str:
@@ -566,7 +571,7 @@ def _place(
 ) -> list[tuple[int, int, Cue]]:
     """Timeline frames of each cue (rounded to the nearest frame), sorted by start."""
     spans: list[tuple[int, int, Cue]] = []
-    short = 0
+    short = nudged = 0
     for cue in cues:
         if cue.end_ms < cue.start_ms:
             raise ProjectError(
@@ -590,9 +595,18 @@ def _place(
             )
         if end <= start:
             end, short = start + 1, short + 1
+        while _kdenlive_overflows(start, rate):
+            start, end, nudged = start + 1, max(end, start + 2), nudged + 1
+        while _kdenlive_overflows(end, rate):
+            end, nudged = end + 1, nudged + 1
         spans.append((start, end, cue))
     if short:
         warnings.append(f"{short} subtitle(s) shorter than a frame now last one frame.")
+    if nudged:
+        warnings.append(
+            f"{nudged} subtitle edge(s) moved one frame later: Kdenlive 26 writes those times "
+            "wrongly (50.100 for 51.00 s) and reads them back 0.9 s early."
+        )
     return sorted(spans, key=lambda span: (span[0], span[1]))
 
 
